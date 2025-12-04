@@ -1,0 +1,146 @@
+import MetaTrader5 as mt5
+from telegram.ext import Updater, CommandHandler, MessageHandler, Filters
+import requests, time, threading
+import pandas as pd
+import numpy as np
+from datetime import datetime
+
+# ==========================
+# USER CONFIGURATION
+# ==========================
+TELEGRAM_TOKEN = "7665848581:AAFSp6g-avWwRrUN_r2jusoF810UOQtf8Ts"
+ADMIN_ID = 621848489   # change to your telegram ID
+MT5_LOGIN = 209177073
+MT5_PASSWORD = "Exness123"
+MT5_SERVER = "FBS-Real-5"
+
+RISK_PER_TRADE = 0.02  # 2% risk
+LOT_SIZE = 0.10
+SYMBOLS = ["XAUUSD", "EURUSD", "BTCUSD", "USDJPY", "GBPUSD"]
+
+# ==========================
+# MT5 CONNECTION
+# ==========================
+def mt5_connect():
+    print("Connecting MT5...")
+    mt5.initialize()
+    authorized = mt5.login(MT5_LOGIN, password=MT5_PASSWORD, server=MT5_SERVER)
+
+    if authorized:
+        print("MT5 Connected")
+        return True
+    else:
+        print("MT5 connection failed!")
+        return False
+
+
+# ==========================
+# RISK MANAGEMENT
+# ==========================
+def calculate_lot(balance, stop_loss_pips):
+    risk_amount = balance * RISK_PER_TRADE
+    value_per_pip = 1  # simplified
+    raw_lot = risk_amount / (stop_loss_pips * value_per_pip)
+    return max(0.01, min(raw_lot, 1))
+
+
+# ==========================
+# AUTO SIGNAL ENGINE
+# ==========================
+def generate_signal(symbol):
+    rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M15, 0, 50)
+    df = pd.DataFrame(rates)
+
+    df["MA20"] = df["close"].rolling(20).mean()
+    df["MA50"] = df["close"].rolling(50).mean()
+
+    last = df.iloc[-1]
+
+    if last["MA20"] > last["MA50"]:
+        return "BUY"
+    elif last["MA20"] < last["MA50"]:
+        return "SELL"
+    return "NONE"
+
+
+# ==========================
+# PLACE TRADE
+# ==========================
+def place_trade(symbol, direction):
+    balance = mt5.account_info().balance
+    lot = calculate_lot(balance, stop_loss_pips=30)
+
+    price = mt5.symbol_info_tick(symbol).ask if direction == "BUY" else mt5.symbol_info_tick(symbol).bid
+
+    request = {
+        "action": mt5.TRADE_ACTION_DEAL,
+        "symbol": symbol,
+        "volume": lot,
+        "type": mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL,
+        "price": price,
+        "sl": price - 0.50 if direction == "BUY" else price + 0.50,
+        "tp": price + 1.00 if direction == "BUY" else price - 1.00,
+        "magic": 202501,
+        "comment": "AUTO_TRADING_BOT",
+    }
+
+    result = mt5.order_send(request)
+    return result
+
+
+# ==========================
+# TELEGRAM COMMANDS
+# ==========================
+def start(update, context):
+    update.message.reply_text("🤖 MT5 Trading Bot is online.\nSend /signal or /auto")
+
+def signal(update, context):
+    msg = "📊 *Live Signals*\n"
+    for sym in SYMBOLS:
+        sig = generate_signal(sym)
+        msg += f"{sym}: *{sig}*\n"
+    update.message.reply_text(msg, parse_mode="Markdown")
+
+def balance(update, context):
+    bal = mt5.account_info().balance
+    update.message.reply_text(f"💰 Account Balance: {bal}")
+
+def auto_trade_loop(context):
+    while True:
+        for sym in SYMBOLS:
+            sig = generate_signal(sym)
+            if sig in ["BUY", "SELL"]:
+                result = place_trade(sym, sig)
+                context.bot.send_message(ADMIN_ID, f"📈 Auto Trade Executed:\n{sym} {sig}\n{result}")
+        time.sleep(60)
+
+
+def auto(update, context):
+    update.message.reply_text("🟢 Auto Trading Started.")
+    thread = threading.Thread(target=auto_trade_loop, args=(context,))
+    thread.start()
+
+
+# ==========================
+# RUN BOT
+# ==========================
+def main():
+    if not mt5_connect():
+        print("MT5 Error: Cannot start bot.")
+        return
+
+    updater = Updater(TELEGRAM_TOKEN, use_context=True)
+    dp = updater.dispatcher
+
+    dp.add_handler(CommandHandler("start", start))
+    dp.add_handler(CommandHandler("signal", signal))
+    dp.add_handler(CommandHandler("balance", balance))
+    dp.add_handler(CommandHandler("auto", auto))
+
+    updater.start_polling()
+    print("Bot running...")
+    updater.idle()
+
+
+if __name__ == "__main__":
+    main()
